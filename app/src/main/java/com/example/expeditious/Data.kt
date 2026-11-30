@@ -236,7 +236,7 @@ class AppState(val store: Store) {
         store.saveCapsules(capsules)
     }
 
-    fun setReminder(on: Boolean) { store.setReminder(on); reminder = on }
+    fun changeReminder(on: Boolean) { store.setReminder(on); reminder = on }
 
     fun restore(uri: Uri): Boolean {
         if (!store.importFrom(uri)) return false
