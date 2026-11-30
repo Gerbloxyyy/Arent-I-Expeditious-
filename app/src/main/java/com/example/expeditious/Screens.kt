@@ -17,6 +17,8 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -32,6 +34,8 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import java.time.Instant
 import java.time.LocalDate
 import java.time.LocalDateTime
@@ -47,14 +51,23 @@ private fun fmtMs(ms: Long): String =
 
 /* ---------------------------------------------------------------- Postcards */
 
+private const val MAX_PER_DAY = 3
+
 @Composable
 fun PostcardsScreen(s: AppState) {
+    val ctx = LocalContext.current
     val today = LocalDate.now().toString()
-    val done = s.postcards.any { it.day == today }
+    val todayCount = s.postcards.count { it.day == today }
+    val canAdd = todayCount < MAX_PER_DAY
+    val dayCount = s.postcards.map { it.day }.distinct().size
     var photo by rememberSaveable { mutableStateOf<String?>(null) }
     var line by rememberSaveable { mutableStateOf("") }
     var err by remember { mutableStateOf("") }
     var del by remember { mutableStateOf<Postcard?>(null) }
+    var viewer by remember { mutableStateOf(false) }
+    val askPerm = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        s.setReminder(granted)
+    }
 
     LazyVerticalGrid(
         columns = GridCells.Adaptive(150.dp),
@@ -65,16 +78,42 @@ fun PostcardsScreen(s: AppState) {
     ) {
         item(span = { GridItemSpan(maxLineSpan) }) {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Heading("Pocket Postcards", "One photo and one line a day. ${s.postcards.size} of 365 days filed.")
-                if (done) {
-                    Panel { Text("Today’s postcard is in the stack. Come back tomorrow.") }
+                Heading(
+                    "Pocket Postcards",
+                    "$dayCount of 365 days filed, ${s.postcards.size} ${if (s.postcards.size == 1) "postcard" else "postcards"} in all."
+                )
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text("Daily reminder at 8 PM", modifier = Modifier.weight(1f))
+                    Switch(
+                        checked = s.reminder,
+                        onCheckedChange = { on ->
+                            if (!on) {
+                                s.setReminder(false)
+                            } else if (Build.VERSION.SDK_INT >= 33 &&
+                                ctx.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                            ) {
+                                askPerm.launch(Manifest.permission.POST_NOTIFICATIONS)
+                            } else {
+                                s.setReminder(true)
+                            }
+                        }
+                    )
+                }
+                if (s.postcards.isNotEmpty()) {
+                    OutlinedButton(onClick = { viewer = true }, modifier = Modifier.fillMaxWidth()) {
+                        Text("Flip through the stack")
+                    }
+                }
+                if (!canAdd) {
+                    Panel { Text("You’ve filed $MAX_PER_DAY postcards today. The stack is full until tomorrow.") }
                 } else {
                     Panel {
+                        Text("Today: $todayCount of $MAX_PER_DAY postcards", fontWeight = FontWeight.Bold)
                         PhotoPicker(s.store, photo) { photo = it }
                         OutlinedTextField(
                             value = line,
                             onValueChange = { if (it.length <= 140) line = it },
-                            label = { Text("One line about today") },
+                            label = { Text("One line about this moment") },
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth()
                         )
@@ -83,9 +122,9 @@ fun PostcardsScreen(s: AppState) {
                             val p = photo
                             when {
                                 p == null -> err = "Add a photo first."
-                                line.isBlank() -> err = "Write one line about today."
+                                line.isBlank() -> err = "Write one line first."
                                 else -> {
-                                    s.add(Postcard(UUID.randomUUID().toString(), today, p, line.trim()))
+                                    s.add(Postcard(UUID.randomUUID().toString(), today, p, line.trim(), System.currentTimeMillis()))
                                     photo = null; line = ""; err = ""
                                 }
                             }
@@ -101,54 +140,64 @@ fun PostcardsScreen(s: AppState) {
             PostcardCard(s.store, p, i) { del = p }
         }
     }
+    if (viewer) PostcardViewer(s.store, s.postcards) { viewer = false }
     del?.let { p ->
         ConfirmDelete("Delete this postcard?", onYes = { s.remove(p); del = null }, onNo = { del = null })
     }
 }
 
 @Composable
-private fun PostcardCard(store: Store, p: Postcard, index: Int, onDelete: () -> Unit) {
+private fun FlipCard(
+    store: Store, p: Postcard, tilt: Float, sample: Int, textSize: Int, modifier: Modifier = Modifier
+) {
     var flipped by remember { mutableStateOf(false) }
     val rot by animateFloatAsState(if (flipped) 180f else 0f, label = "flip")
-    val tilt = listOf(-1.6f, 1.2f, -0.6f)[index % 3]
     val navy = Color(0xFF14213D)
     val red = Color(0xFFD62839)
     val date = LocalDate.parse(p.day)
 
-    Box(Modifier.fillMaxWidth()) {
-        Surface(
-            onClick = { flipped = !flipped },
-            shape = RoundedCornerShape(3.dp),
-            color = Color.White,
-            shadowElevation = 4.dp,
-            modifier = Modifier
-                .fillMaxWidth()
-                .aspectRatio(1.5f)
-                .graphicsLayer { rotationY = rot; rotationZ = tilt; cameraDistance = 12f * density }
-        ) {
-            Box(Modifier.fillMaxSize().padding(6.dp)) {
-                if (rot <= 90f) {
-                    Photo(store, p.photo, Modifier.fillMaxSize(), sample = 2, desc = "Postcard photo")
+    Surface(
+        onClick = { flipped = !flipped },
+        shape = RoundedCornerShape(3.dp),
+        color = Color.White,
+        shadowElevation = 4.dp,
+        modifier = modifier
+            .aspectRatio(1.5f)
+            .graphicsLayer { rotationY = rot; rotationZ = tilt; cameraDistance = 12f * density }
+    ) {
+        Box(Modifier.fillMaxSize().padding(6.dp)) {
+            if (rot <= 90f) {
+                Photo(store, p.photo, Modifier.fillMaxSize(), sample = sample, desc = "Postcard photo")
+                Text(
+                    fmtDate(date, short = true), color = red, fontSize = 10.sp, fontWeight = FontWeight.ExtraBold,
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .rotate(-4f)
+                        .background(Color.White)
+                        .border(1.5.dp, red, RoundedCornerShape(2.dp))
+                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                )
+            } else {
+                Box(Modifier.fillMaxSize().graphicsLayer { rotationY = 180f }) {
                     Text(
-                        fmtDate(date, short = true), color = red, fontSize = 10.sp, fontWeight = FontWeight.ExtraBold,
-                        modifier = Modifier
-                            .align(Alignment.BottomEnd)
-                            .rotate(-4f)
-                            .background(Color.White)
-                            .border(1.5.dp, red, RoundedCornerShape(2.dp))
-                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                        p.text, color = navy, fontFamily = FontFamily.Cursive,
+                        fontSize = textSize.sp, lineHeight = (textSize + 2).sp
                     )
-                } else {
-                    Box(Modifier.fillMaxSize().graphicsLayer { rotationY = 180f }) {
-                        Text(p.text, color = navy, fontFamily = FontFamily.Cursive, fontSize = 18.sp, lineHeight = 20.sp)
-                        Text(
-                            fmtDate(date), color = Color(0xFF5D6B82), fontSize = 10.sp,
-                            modifier = Modifier.align(Alignment.BottomEnd)
-                        )
-                    }
+                    Text(
+                        fmtDate(date), color = Color(0xFF5D6B82), fontSize = 10.sp,
+                        modifier = Modifier.align(Alignment.BottomEnd)
+                    )
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun PostcardCard(store: Store, p: Postcard, index: Int, onDelete: () -> Unit) {
+    val tilt = listOf(-1.6f, 1.2f, -0.6f)[index % 3]
+    Box(Modifier.fillMaxWidth()) {
+        FlipCard(store, p, tilt, sample = 2, textSize = 18, modifier = Modifier.fillMaxWidth())
         Surface(
             onClick = onDelete,
             shape = RoundedCornerShape(50),
@@ -157,6 +206,39 @@ private fun PostcardCard(store: Store, p: Postcard, index: Int, onDelete: () -> 
         ) {
             Box(contentAlignment = Alignment.Center) {
                 Text("×", color = MaterialTheme.colorScheme.background, fontSize = 16.sp)
+            }
+        }
+    }
+}
+
+/** Full-screen swipe-through of every postcard, newest first. Tap a card to flip it. */
+@Composable
+private fun PostcardViewer(store: Store, cards: List<Postcard>, onClose: () -> Unit) {
+    Dialog(onDismissRequest = onClose, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+            val pager = rememberPagerState { cards.size }
+            Column(
+                Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.systemBars).padding(16.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Text("${pager.currentPage + 1} of ${cards.size}", fontWeight = FontWeight.Bold)
+                    TextButton(onClick = onClose) { Text("Close") }
+                }
+                HorizontalPager(
+                    state = pager,
+                    modifier = Modifier.weight(1f),
+                    contentPadding = PaddingValues(horizontal = 8.dp),
+                    pageSpacing = 16.dp,
+                    verticalAlignment = Alignment.CenterVertically
+                ) { page ->
+                    FlipCard(store, cards[page], tilt = 0f, sample = 1, textSize = 28, modifier = Modifier.fillMaxWidth())
+                }
+                Text(
+                    "Swipe for more. Tap a postcard to flip it.",
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    style = MaterialTheme.typography.bodySmall
+                )
             }
         }
     }

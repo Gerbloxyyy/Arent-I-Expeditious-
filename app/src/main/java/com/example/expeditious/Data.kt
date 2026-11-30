@@ -10,26 +10,37 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.workDataOf
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.time.Duration
+import java.time.LocalDateTime
 import java.util.UUID
 import java.util.concurrent.TimeUnit
+import java.util.zip.ZipEntry
+import java.util.zip.ZipInputStream
+import java.util.zip.ZipOutputStream
 
-data class Postcard(val id: String, val day: String, val photo: String, val text: String)
+data class Postcard(val id: String, val day: String, val photo: String, val text: String, val created: Long = 0L)
 data class Exhibit(val id: String, val created: Long, val photo: String, val name: String, val desc: String)
 data class Capsule(
     val id: String, val written: Long, val opens: Long,
     val span: String, val text: String, val opened: Boolean
 )
 
+val postcardOrder: Comparator<Postcard> =
+    compareByDescending<Postcard> { it.day }.thenByDescending { it.created }
+
 /** Plain JSON files plus JPEGs in the app's private storage. No database needed. */
 class Store(private val ctx: Context) {
     private val dir = File(ctx.filesDir, "data").apply { mkdirs() }
     private val photos = File(ctx.filesDir, "photos").apply { mkdirs() }
+    private val prefs = ctx.getSharedPreferences("prefs", Context.MODE_PRIVATE)
 
     private fun read(name: String): JSONArray =
         try { JSONArray(File(dir, "$name.json").readText()) } catch (e: Exception) { JSONArray() }
@@ -44,11 +55,12 @@ class Store(private val ctx: Context) {
     }
 
     fun loadPostcards() = readList("postcards") {
-        Postcard(it.getString("id"), it.getString("day"), it.getString("photo"), it.getString("text"))
-    }.sortedByDescending { it.day }
+        Postcard(it.getString("id"), it.getString("day"), it.getString("photo"), it.getString("text"), it.optLong("created", 0L))
+    }.sortedWith(postcardOrder)
 
     fun savePostcards(l: List<Postcard>) = write("postcards", l.map {
-        JSONObject().put("id", it.id).put("day", it.day).put("photo", it.photo).put("text", it.text)
+        JSONObject().put("id", it.id).put("day", it.day).put("photo", it.photo)
+            .put("text", it.text).put("created", it.created)
     })
 
     fun loadExhibits() = readList("exhibits") {
@@ -94,6 +106,8 @@ class Store(private val ctx: Context) {
 
     fun deletePhoto(name: String) { File(photos, name).delete() }
 
+    /* ---- capsules ---- */
+
     fun scheduleCapsule(c: Capsule) {
         val delay = maxOf(0L, c.opens - System.currentTimeMillis())
         val req = OneTimeWorkRequestBuilder<CapsuleWorker>()
@@ -105,14 +119,103 @@ class Store(private val ctx: Context) {
     }
 
     fun cancelCapsule(id: String) { WorkManager.getInstance(ctx).cancelAllWorkByTag(id) }
+
+    /* ---- daily postcard reminder (8 PM) ---- */
+
+    fun reminderOn(): Boolean = prefs.getBoolean("reminder", false)
+
+    fun setReminder(on: Boolean) {
+        prefs.edit().putBoolean("reminder", on).apply()
+        val wm = WorkManager.getInstance(ctx)
+        if (on) {
+            val now = LocalDateTime.now()
+            var next = now.toLocalDate().atTime(20, 0)
+            if (!next.isAfter(now)) next = next.plusDays(1)
+            val delay = Duration.between(now, next).toMillis()
+            val req = PeriodicWorkRequestBuilder<ReminderWorker>(24, TimeUnit.HOURS)
+                .setInitialDelay(delay, TimeUnit.MILLISECONDS)
+                .build()
+            wm.enqueueUniquePeriodicWork("daily-reminder", ExistingPeriodicWorkPolicy.UPDATE, req)
+        } else {
+            wm.cancelUniqueWork("daily-reminder")
+        }
+    }
+
+    /* ---- backup: everything in one zip ---- */
+
+    fun exportTo(uri: Uri): Boolean = try {
+        val out = ctx.contentResolver.openOutputStream(uri)
+        if (out == null) {
+            false
+        } else {
+            ZipOutputStream(out).use { z ->
+                dir.listFiles()?.forEach { f ->
+                    z.putNextEntry(ZipEntry("data/${f.name}"))
+                    f.inputStream().use { it.copyTo(z) }
+                    z.closeEntry()
+                }
+                photos.listFiles()?.forEach { f ->
+                    z.putNextEntry(ZipEntry("photos/${f.name}"))
+                    f.inputStream().use { it.copyTo(z) }
+                    z.closeEntry()
+                }
+            }
+            true
+        }
+    } catch (e: Exception) {
+        false
+    }
+
+    /** Replaces everything on this phone with the contents of a backup zip. */
+    fun importFrom(uri: Uri): Boolean = try {
+        val tmp = File(ctx.cacheDir, "restore").apply { deleteRecursively(); mkdirs() }
+        val tmpData = File(tmp, "data").apply { mkdirs() }
+        val tmpPhotos = File(tmp, "photos").apply { mkdirs() }
+        var n = 0
+        val input = ctx.contentResolver.openInputStream(uri)
+        if (input == null) {
+            false
+        } else {
+            ZipInputStream(input).use { z ->
+                var e = z.nextEntry
+                while (e != null) {
+                    val base = File(e.name).name
+                    val target: File? = when {
+                        e.isDirectory -> null
+                        e.name.startsWith("data/") && base.endsWith(".json") -> File(tmpData, base)
+                        e.name.startsWith("photos/") && base.endsWith(".jpg") -> File(tmpPhotos, base)
+                        else -> null
+                    }
+                    if (target != null) {
+                        target.outputStream().use { z.copyTo(it) }
+                        n++
+                    }
+                    e = z.nextEntry
+                }
+            }
+            if (n == 0) {
+                false
+            } else {
+                dir.listFiles()?.forEach { it.delete() }
+                photos.listFiles()?.forEach { it.delete() }
+                tmpData.listFiles()?.forEach { it.copyTo(File(dir, it.name), true) }
+                tmpPhotos.listFiles()?.forEach { it.copyTo(File(photos, it.name), true) }
+                tmp.deleteRecursively()
+                true
+            }
+        }
+    } catch (e: Exception) {
+        false
+    }
 }
 
 class AppState(val store: Store) {
     var postcards by mutableStateOf(store.loadPostcards())
     var exhibits by mutableStateOf(store.loadExhibits())
     var capsules by mutableStateOf(store.loadCapsules())
+    var reminder by mutableStateOf(store.reminderOn())
 
-    fun add(p: Postcard) { postcards = (postcards + p).sortedByDescending { it.day }; store.savePostcards(postcards) }
+    fun add(p: Postcard) { postcards = (postcards + p).sortedWith(postcardOrder); store.savePostcards(postcards) }
     fun remove(p: Postcard) { store.deletePhoto(p.photo); postcards = postcards - p; store.savePostcards(postcards) }
 
     fun add(e: Exhibit) { exhibits = (exhibits + e).sortedBy { it.created }; store.saveExhibits(exhibits) }
@@ -131,5 +234,18 @@ class AppState(val store: Store) {
         store.cancelCapsule(c.id)
         capsules = capsules - c
         store.saveCapsules(capsules)
+    }
+
+    fun setReminder(on: Boolean) { store.setReminder(on); reminder = on }
+
+    fun restore(uri: Uri): Boolean {
+        if (!store.importFrom(uri)) return false
+        capsules.forEach { store.cancelCapsule(it.id) }
+        postcards = store.loadPostcards()
+        exhibits = store.loadExhibits()
+        capsules = store.loadCapsules()
+        val now = System.currentTimeMillis()
+        capsules.filter { it.opens > now }.forEach { store.scheduleCapsule(it) }
+        return true
     }
 }

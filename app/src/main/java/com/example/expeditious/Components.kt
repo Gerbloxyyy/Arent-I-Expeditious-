@@ -76,11 +76,11 @@ fun ErrorText(msg: String) {
 }
 
 @Composable
-fun ConfirmDelete(title: String, onYes: () -> Unit, onNo: () -> Unit) {
+fun ConfirmDelete(title: String, onYes: () -> Unit, onNo: () -> Unit, yesLabel: String = "Delete") {
     AlertDialog(
         onDismissRequest = onNo,
         title = { Text(title) },
-        confirmButton = { TextButton(onClick = onYes) { Text("Delete") } },
+        confirmButton = { TextButton(onClick = onYes) { Text(yesLabel) } },
         dismissButton = { TextButton(onClick = onNo) { Text("Cancel") } }
     )
 }
