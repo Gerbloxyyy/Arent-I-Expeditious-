@@ -66,7 +66,7 @@ fun PostcardsScreen(s: AppState) {
     var del by remember { mutableStateOf<Postcard?>(null) }
     var viewer by remember { mutableStateOf(false) }
     val askPerm = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        s.setReminder(granted)
+        s.changeReminder(granted)
     }
 
     LazyVerticalGrid(
@@ -88,13 +88,13 @@ fun PostcardsScreen(s: AppState) {
                         checked = s.reminder,
                         onCheckedChange = { on ->
                             if (!on) {
-                                s.setReminder(false)
+                                s.changeReminder(false)
                             } else if (Build.VERSION.SDK_INT >= 33 &&
                                 ctx.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
                             ) {
                                 askPerm.launch(Manifest.permission.POST_NOTIFICATIONS)
                             } else {
-                                s.setReminder(true)
+                                s.changeReminder(true)
                             }
                         }
                     )
